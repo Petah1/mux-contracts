@@ -21,7 +21,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
 };
 
 // ── Audit events ──────────────────────────────────────────────────────────────
@@ -114,6 +114,21 @@ impl MuxSpendingPolicy {
         Ok(())
     }
 
+    /// Upgrade the contract WASM. Admin only.
+    ///
+    /// See `docs/contract-upgrade-pattern.md` for storage-compatibility rules
+    /// that must be observed between versions. Instance storage (admin and all
+    /// policy records) is preserved across upgrades by the Soroban host.
+    ///
+    /// Extends the instance storage TTL so an upgrade performed just before a
+    /// long quiet period does not leave storage at risk of expiry (T-21).
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), SpendingPolicyError> {
+        Self::require_admin(&env)?;
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        Self::extend_ttl(&env);
+        Ok(())
+    }
+
     /// Set or replace the spend limit for an account/asset pair.
     ///
     /// Only the initialized admin can change policies. The configured limit
@@ -197,7 +212,11 @@ impl MuxSpendingPolicy {
             );
             return Err(SpendingPolicyError::PolicyNotFound);
         }
-        let policy: SpendLimit = env.storage().instance().get(&key).unwrap();
+        let policy: SpendLimit = env
+            .storage()
+            .instance()
+            .get(&key)
+            .ok_or(SpendingPolicyError::PolicyNotFound)?;
         if amount > policy.limit {
             emit(
                 &env,
@@ -297,6 +316,25 @@ mod tests {
             client.try_initialize(&admin),
             Err(Ok(SpendingPolicyError::AlreadyInitialized))
         );
+    }
+
+    #[test]
+    fn test_set_policy_requires_admin_auth() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, MuxSpendingPolicy);
+        let client = MuxSpendingPolicyClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        {
+            let _guard = env.mock_all_auths();
+            client.initialize(&admin);
+        }
+
+        let account = Address::generate(&env);
+        let asset = Address::generate(&env);
+        let result = client.try_set_policy(&account, &asset, &1000, &17280);
+        assert!(result.is_err());
+        assert!(client.try_get_policy(&account, &asset).is_err());
+        assert_eq!(env.events().all().len(), 1);
     }
 
     // ── set_policy ────────────────────────────────────────────────────────────
